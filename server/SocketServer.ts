@@ -3,14 +3,25 @@ import type {
   BotDifficulty,
   GameMode,
   GameSettings,
+  LanPeerReport,
   MapId,
+  MatchResult,
   PlayerInputState,
+  TransportPreference,
 } from '../src/shared/types.ts';
 import { PROTOCOL_VERSION } from '../src/shared/config.ts';
+import { areSamePublicNetwork, normalizeClientIp } from '../src/network/lanPolicy.ts';
 import { RoomManager } from './RoomManager.ts';
+
+function extractSocketIp(socket: Socket): string {
+  const xff = socket.handshake.headers['x-forwarded-for'];
+  const raw = Array.isArray(xff) ? xff[0] : (xff ?? socket.handshake.address ?? '');
+  return normalizeClientIp(raw);
+}
 
 export function attachSocketServer(io: Server): RoomManager {
   const roomManager = new RoomManager(io);
+  const socketIps = new Map<string, string>();
 
   // Refuse clients built against a different protocol (stale browser tab / stale deploy).
   io.use((socket, next) => {
@@ -25,6 +36,8 @@ export function attachSocketServer(io: Server): RoomManager {
   });
 
   io.on('connection', (socket: Socket) => {
+    socketIps.set(socket.id, extractSocketIp(socket));
+
     socket.on(
       'room:create',
       (
@@ -32,6 +45,7 @@ export function attachSocketServer(io: Server): RoomManager {
           playerId: string;
           nickname: string;
           settings?: Partial<GameSettings>;
+          lanHostCapable?: boolean;
         },
         ack?: (res: unknown) => void
       ) => {
@@ -47,6 +61,9 @@ export function attachSocketServer(io: Server): RoomManager {
           cleanNick,
           payload?.settings
         );
+        if (payload?.lanHostCapable) {
+          room.reportLanHostCapable(playerId, true);
+        }
         socket.join(room.code);
         ack?.({ ok: true, room: room.getRoomInfo(), playerId });
       }
@@ -121,11 +138,58 @@ export function attachSocketServer(io: Server): RoomManager {
         mapId?: MapId;
         rerollMap?: boolean;
         includeBetaMaps?: boolean;
+        transportPreference?: TransportPreference;
         settings?: Partial<GameSettings>;
       }) => {
         const ctx = roomManager.getRoomBySocket(socket.id);
         if (!ctx) return;
         ctx.room.updateLobbyConfig(ctx.playerId, payload);
+      }
+    );
+
+    socket.on('room:lanHostCapable', (payload: { capable?: boolean }) => {
+      const ctx = roomManager.getRoomBySocket(socket.id);
+      if (!ctx) return;
+      ctx.room.reportLanHostCapable(ctx.playerId, Boolean(payload?.capable));
+    });
+
+    socket.on(
+      'room:lanReport',
+      (payload: { hostId: string; direct: boolean; candidateType: string; rttMs: number | null }) => {
+        const ctx = roomManager.getRoomBySocket(socket.id);
+        if (!ctx || !payload?.hostId) return;
+        const report: LanPeerReport = {
+          direct: Boolean(payload.direct),
+          candidateType: String(payload.candidateType || 'unknown'),
+          rttMs: typeof payload.rttMs === 'number' ? payload.rttMs : null,
+        };
+        ctx.room.reportLanPeerStatus(ctx.playerId, payload.hostId, report);
+      }
+    );
+
+    socket.on(
+      'rtc:signal',
+      (payload: {
+        targetPlayerId: string;
+        kind: 'offer' | 'answer' | 'ice' | 'reset';
+        sdp?: unknown;
+        candidate?: unknown;
+      }) => {
+        const ctx = roomManager.getRoomBySocket(socket.id);
+        if (!ctx || !payload?.targetPlayerId) return;
+        const targetSocketId = ctx.room.getSocketIdForPlayer(payload.targetPlayerId);
+        if (!targetSocketId) return;
+        const samePublicIp = areSamePublicNetwork(
+          socketIps.get(socket.id),
+          socketIps.get(targetSocketId)
+        );
+        io.to(targetSocketId).emit('rtc:signal', {
+          fromPlayerId: ctx.playerId,
+          kind: payload.kind,
+          sdp: payload.sdp,
+          candidate: payload.candidate,
+          samePublicIp,
+        });
       }
     );
 
@@ -157,6 +221,12 @@ export function attachSocketServer(io: Server): RoomManager {
       ctx.room.startMatch(ctx.playerId, Boolean(payload?.randomizeMap));
     });
 
+    socket.on('match:lanEnded', (result: MatchResult) => {
+      const ctx = roomManager.getRoomBySocket(socket.id);
+      if (!ctx || !result) return;
+      ctx.room.finishLanMatch(ctx.playerId, result);
+    });
+
     socket.on('match:returnToLobby', () => {
       const ctx = roomManager.getRoomBySocket(socket.id);
       if (!ctx) return;
@@ -180,6 +250,7 @@ export function attachSocketServer(io: Server): RoomManager {
     });
 
     socket.on('disconnect', () => {
+      socketIps.delete(socket.id);
       roomManager.disconnectSocket(socket.id);
     });
   });

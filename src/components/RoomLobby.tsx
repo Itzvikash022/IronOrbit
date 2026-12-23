@@ -24,6 +24,7 @@ import {
   GameSettings,
   MapId,
   RoomInfo,
+  TransportPreference,
   isTeamMode,
 } from '../shared/types';
 
@@ -37,6 +38,7 @@ interface RoomLobbyProps {
   onChangeMap: (mapId: MapId) => void;
   onRerollMap: () => void;
   onToggleBetaMaps: (enabled: boolean) => void;
+  onChangeTransportPreference?: (pref: TransportPreference) => void;
   onSwitchTeam: (team: 'red' | 'blue') => void;
   onPatchSettings: (patch: Partial<GameSettings>) => void;
   onSetBots: (count: number, difficulty: BotDifficulty) => void;
@@ -76,6 +78,7 @@ export const RoomLobby: React.FC<RoomLobbyProps> = ({
   onChangeMap,
   onRerollMap,
   onToggleBetaMaps,
+  onChangeTransportPreference,
   onSwitchTeam,
   onPatchSettings,
   onSetBots,
@@ -95,6 +98,24 @@ export const RoomLobby: React.FC<RoomLobbyProps> = ({
   const obstacleIds = BETA_MAP_IDS.filter((id) => ARENA_MAPS[id].category === 'obstacle');
   const localPlayer = room.players.find((p) => p.id === localPlayerId);
 
+  const lanState = room.lan;
+  const lanPref = lanState?.preference ?? 'auto';
+  const lanActive = lanState?.activeTransport === 'lan';
+  const remoteHumans = room.players.filter(
+    (p) => !p.isBot && p.connected && p.id !== room.hostId
+  );
+  const lanChecking =
+    lanPref === 'auto' &&
+    !lanActive &&
+    remoteHumans.some((p) => !lanState?.peerStatus?.[p.id]);
+  const transportLabel = lanActive
+    ? remoteHumans.length > 0
+      ? 'LAN Direct'
+      : 'Local Host'
+    : lanChecking
+      ? 'Checking LAN'
+      : 'Server Relay';
+
   const handleCopyCode = () => {
     navigator.clipboard?.writeText(room.code).catch(() => {});
     setCopied(true);
@@ -105,7 +126,7 @@ export const RoomLobby: React.FC<RoomLobbyProps> = ({
     <div className="fixed inset-0 z-20 flex items-center justify-center p-4 sm:p-8 bg-[#0b0f14]/80">
       <div className="w-full max-w-4xl bg-[#111720] border border-slate-700/80 rounded-xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
         {/* Lobby Header */}
-        <div className="px-6 py-4 bg-[#0d1219] border-b border-slate-800 flex flex-wrap items-center justify-between gap-4">
+        <div className="px-4 py-3 sm:px-6 sm:py-4 bg-[#0d1219] border-b border-slate-800 flex flex-wrap items-center justify-between gap-3 sm:gap-4">
           <div>
             <h1 className="font-display font-bold text-2xl tracking-wide text-slate-100">
               Staging Lobby
@@ -115,7 +136,7 @@ export const RoomLobby: React.FC<RoomLobbyProps> = ({
             </p>
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-2 sm:gap-3">
             {pingMs !== null && (
               <div
                 data-testid="lobby-ping"
@@ -132,8 +153,42 @@ export const RoomLobby: React.FC<RoomLobbyProps> = ({
               </div>
             )}
 
+            {lanState && (
+              <button
+                type="button"
+                data-testid="lobby-transport"
+                disabled={!isHost || !onChangeTransportPreference}
+                onClick={() =>
+                  onChangeTransportPreference?.(lanPref === 'auto' ? 'server' : 'auto')
+                }
+                title={
+                  isHost
+                    ? 'Auto LAN uses direct peer-to-peer on the same network and falls back to the server otherwise. Click to switch.'
+                    : 'Match network transport'
+                }
+                className={`inline-flex h-9 items-center gap-1.5 rounded-lg px-2.5 border text-xs font-semibold transition-colors whitespace-nowrap ${
+                  lanActive
+                    ? 'bg-emerald-500/12 border-emerald-500/50 text-emerald-300'
+                    : lanChecking
+                      ? 'bg-sky-500/10 border-sky-500/40 text-sky-300'
+                      : 'bg-[#0b0f14] border-slate-700 text-slate-300'
+                } ${isHost && onChangeTransportPreference ? 'cursor-pointer hover:brightness-110' : 'cursor-default'}`}
+              >
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    lanActive
+                      ? 'bg-emerald-400'
+                      : lanChecking
+                        ? 'bg-sky-400 animate-pulse'
+                        : 'bg-amber-400'
+                  }`}
+                />
+                <span>{transportLabel}</span>
+              </button>
+            )}
+
             <div className="flex items-center gap-2 bg-[#0b0f14] border border-slate-700 rounded-lg px-3.5 py-2">
-              <span className="text-xs text-slate-400 font-medium">Room Code</span>
+              <span className="text-xs text-slate-400 font-medium whitespace-nowrap">Room Code</span>
               <span
                 data-testid="lobby-room-code"
                 className="font-mono-num font-bold text-lg text-amber-400 tracking-widest"
@@ -660,6 +715,31 @@ export const RoomLobby: React.FC<RoomLobbyProps> = ({
                   </div>
 
                   <div className="flex items-center gap-3 text-xs text-slate-400 shrink-0">
+                    {!p.isBot && !p.isHost && lanState && (() => {
+                      const rep = lanState.peerStatus?.[p.id];
+                      if (!rep) {
+                        return (
+                          <span className="text-[10px] font-mono-num text-slate-500">
+                            LAN...
+                          </span>
+                        );
+                      }
+                      return rep.direct ? (
+                        <span
+                          title={`Direct LAN P2P (${rep.rttMs ?? '<5'} ms)`}
+                          className="text-[10px] font-mono-num font-semibold text-emerald-400"
+                        >
+                          LAN {rep.rttMs !== null ? `${rep.rttMs}ms` : ''}
+                        </span>
+                      ) : (
+                        <span
+                          title="Not on direct LAN — room uses Server Relay"
+                          className="text-[10px] font-mono-num font-semibold text-amber-400/90"
+                        >
+                          WAN
+                        </span>
+                      );
+                    })()}
                     {isTeamMode(room.mode) && (
                       <span
                         className={

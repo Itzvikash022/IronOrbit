@@ -406,3 +406,208 @@ test('bots: solo CTF allowed, second human blocked while CTF+bots, kill modes al
     httpServer.close();
   }
 });
+
+test('LAN signaling relay, LAN match delegation, server fallback, and mid-match host drop', async () => {
+  const httpServer = http.createServer();
+  const io = new SocketIOServer(httpServer, { cors: { origin: '*' } });
+  const roomManager = attachSocketServer(io);
+
+  await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
+  const address = httpServer.address();
+  assert.ok(address && typeof address !== 'string');
+  const url = `http://127.0.0.1:${address.port}`;
+
+  const host = await connectClient(url);
+  const guest = await connectClient(url);
+  const outsider = await connectClient(url);
+
+  try {
+    // 1. Host creates LAN-capable room -> solo room is LAN-ready immediately
+    const created = await new Promise<{ ok: boolean; room: RoomInfo }>((resolve) => {
+      host.emit(
+        'room:create',
+        { playerId: 'lanH', nickname: 'LanHost', lanHostCapable: true },
+        resolve
+      );
+    });
+    assert.equal(created.ok, true);
+    assert.equal(created.room.lan?.hostCapable, true);
+    assert.equal(created.room.lan?.lanReady, true);
+    assert.equal(created.room.lan?.activeTransport, 'lan');
+
+    // Outsider creates an isolated room
+    await new Promise((resolve) => {
+      outsider.emit('room:create', { playerId: 'out1', nickname: 'Outsider' }, resolve);
+    });
+
+    // 2. Guest joins -> lanReady pauses until guest reports direct LAN link
+    const joined = await new Promise<{ ok: boolean; room: RoomInfo }>((resolve) => {
+      guest.emit('room:join', { code: created.room.code, playerId: 'lanG', nickname: 'LanGuest' }, resolve);
+    });
+    assert.equal(joined.ok, true);
+    assert.equal(joined.room.lan?.lanReady, false);
+    assert.equal(joined.room.lan?.activeTransport, 'server');
+
+    // 3. Verify rtc:signal relays within room with samePublicIp: true and never crosses rooms
+    let outsiderReceivedSignal = false;
+    outsider.on('rtc:signal', () => {
+      outsiderReceivedSignal = true;
+    });
+    const hostSignalPromise = new Promise<{
+      fromPlayerId: string;
+      kind: string;
+      samePublicIp?: boolean;
+    }>((resolve) => {
+      host.once('rtc:signal', resolve);
+    });
+    guest.emit('rtc:signal', {
+      targetPlayerId: 'lanH',
+      kind: 'offer',
+      sdp: { type: 'offer', sdp: 'v=0' },
+    });
+    outsider.emit('rtc:signal', {
+      targetPlayerId: 'lanH',
+      kind: 'offer',
+      sdp: { type: 'offer', sdp: 'v=0-intruder' },
+    });
+    const relayed = await hostSignalPromise;
+    assert.equal(relayed.fromPlayerId, 'lanG');
+    assert.equal(relayed.kind, 'offer');
+    assert.equal(relayed.samePublicIp, true);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(outsiderReceivedSignal, false);
+
+    const waitForRoom = (
+      sock: Socket,
+      pred: (r: RoomInfo) => boolean
+    ): Promise<RoomInfo> =>
+      new Promise((resolve) => {
+        const handler = (r: RoomInfo) => {
+          if (pred(r)) {
+            sock.off('room:updated', handler);
+            resolve(r);
+          }
+        };
+        sock.on('room:updated', handler);
+      });
+
+    // 4. Guest reports WAN failure -> stays on server relay
+    const wanRoomPromise = waitForRoom(
+      host,
+      (r) => r.lan?.peerStatus?.lanG?.direct === false
+    );
+    guest.emit('room:lanReport', {
+      hostId: 'lanH',
+      direct: false,
+      candidateType: 'srflx',
+      rttMs: 120,
+    });
+    const wanRoom = await wanRoomPromise;
+    assert.equal(wanRoom.lan?.lanReady, false);
+    assert.equal(wanRoom.lan?.activeTransport, 'server');
+
+    // 5. Guest reports direct LAN -> becomes LAN Ready
+    const lanReadyPromise = waitForRoom(
+      host,
+      (r) => Boolean(r.lan?.lanReady) && r.lan?.activeTransport === 'lan'
+    );
+    guest.emit('room:lanReport', {
+      hostId: 'lanH',
+      direct: true,
+      candidateType: 'host',
+      rttMs: 2,
+    });
+    const lanRoom = await lanReadyPromise;
+    assert.equal(lanRoom.lan?.lanReady, true);
+    assert.equal(lanRoom.lan?.activeTransport, 'lan');
+
+    // 6. Host toggles Server Relay preference -> falls back cleanly to server
+    const serverPrefPromise = waitForRoom(
+      guest,
+      (r) => r.lan?.preference === 'server'
+    );
+    host.emit('room:config', { transportPreference: 'server' });
+    const serverPrefRoom = await serverPrefPromise;
+    assert.equal(serverPrefRoom.lan?.preference, 'server');
+    assert.equal(serverPrefRoom.lan?.lanReady, false);
+    assert.equal(serverPrefRoom.lan?.activeTransport, 'server');
+
+    // Restore Auto -> back to LAN Ready
+    const autoPrefPromise = waitForRoom(
+      guest,
+      (r) => r.lan?.preference === 'auto' && r.lan?.activeTransport === 'lan'
+    );
+    host.emit('room:config', { transportPreference: 'auto' });
+    const autoRoom = await autoPrefPromise;
+    assert.equal(autoRoom.lan?.activeTransport, 'lan');
+
+    // 7. Start match -> emits match:lanStart instead of server match:started
+    let serverStartedFired = false;
+    guest.on('match:started', () => {
+      serverStartedFired = true;
+    });
+    const lanStartPromise = new Promise<{ room: RoomInfo }>((resolve) => {
+      guest.once('match:lanStart', resolve);
+    });
+    host.emit('match:start', { randomizeMap: false });
+    const lanStart = await lanStartPromise;
+    assert.equal(lanStart.room.status, 'playing');
+    assert.equal(lanStart.room.lan?.activeTransport, 'lan');
+    assert.equal(serverStartedFired, false);
+
+    // 8. Host finishes LAN match via match:lanEnded -> broadcasts match:ended & returns to lobby
+    const lanEndedPromise = new Promise<MatchResult>((resolve) => {
+      guest.once('match:ended', resolve);
+    });
+    host.emit('match:lanEnded', {
+      mode: 'deathmatch',
+      mapId: lanStart.room.mapId,
+      durationSec: 12,
+      endReason: 'milestone',
+      winnerId: 'lanH',
+      winnerName: 'LanHost',
+      winningTeam: 'none',
+      teamScores: { red: 0, blue: 0 },
+      leaderboard: [],
+      totalKills: 10,
+      totalDeaths: 2,
+    } satisfies MatchResult);
+    const endedRes = await lanEndedPromise;
+    assert.equal(endedRes.winnerId, 'lanH');
+
+    // Return to lobby and start another LAN match, then host leaves mid-match
+    const lobbyBackPromise = new Promise<RoomInfo>((resolve) => {
+      guest.once('room:returnedToLobby', resolve);
+    });
+    host.emit('match:returnToLobby');
+    await lobbyBackPromise;
+
+    const secondLanStart = new Promise<{ room: RoomInfo }>((resolve) => {
+      guest.once('match:lanStart', resolve);
+    });
+    host.emit('match:start', { randomizeMap: false });
+    await secondLanStart;
+
+    const hostDroppedPromise = new Promise<{ newHostId: string }>((resolve) => {
+      guest.once('lan:hostDropped', resolve);
+    });
+    const returnedRoomPromise = new Promise<RoomInfo>((resolve) => {
+      guest.once('room:returnedToLobby', resolve);
+    });
+    host.emit('room:leave');
+
+    const dropped = await hostDroppedPromise;
+    const recoveredRoom = await returnedRoomPromise;
+    assert.equal(dropped.newHostId, 'lanG');
+    assert.equal(recoveredRoom.hostId, 'lanG');
+    assert.equal(recoveredRoom.status, 'lobby');
+  } finally {
+    host.disconnect();
+    guest.disconnect();
+    outsider.disconnect();
+    roomManager.destroy();
+    io.close();
+    httpServer.close();
+  }
+});
+

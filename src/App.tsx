@@ -23,6 +23,7 @@ import {
   MatchResult,
   MatchSnapshot,
   RoomInfo,
+  TransportPreference,
 } from './shared/types';
 
 type ShellState = 'home' | 'title' | 'lobby' | 'playing' | 'paused' | 'gameover';
@@ -231,6 +232,10 @@ export default function App() {
       onRoomUpdated: (updatedRoom) => {
         setRoom(updatedRoom);
         sceneRef.current?.updateSettings(updatedRoom.settings);
+        networkClient.measurePing((ms) => setPingMs(ms));
+      },
+      onLanHostDropped: () => {
+        showTempDisconnect('LAN host left the match — returned to lobby.');
       },
       onMatchStarted: ({ room: startedRoom, snapshot: initialSnap }) => {
         setRoom(startedRoom);
@@ -241,6 +246,7 @@ export default function App() {
         setShowLeaderboard(false);
         setShellState('playing');
         soundManager.playMatchStart();
+        networkClient.measurePing((ms) => setPingMs(ms));
 
         // Blur focused button and pass control to arena
         if (document.activeElement instanceof HTMLElement) {
@@ -441,6 +447,7 @@ export default function App() {
     setRoom(res.room);
     setShellState('lobby');
     sceneRef.current?.enterAttractMode(res.room.mapId);
+    networkClient.measurePing((ms) => setPingMs(ms));
   };
 
   const handleJoinRoom = async (code: string) => {
@@ -464,6 +471,7 @@ export default function App() {
     }
     setReconnecting(false);
     syncToRoomState(res.room, res.snapshot, res.matchResult);
+    networkClient.measurePing((ms) => setPingMs(ms));
   };
 
   const handleLeaveRoom = () => {
@@ -500,6 +508,10 @@ export default function App() {
 
   const handleRerollMap = () => {
     networkClient.updateRoomConfig({ rerollMap: true });
+  };
+
+  const handleChangeTransportPreference = (transportPreference: TransportPreference) => {
+    networkClient.updateRoomConfig({ transportPreference });
   };
 
   const handleSwitchTeam = (team: 'red' | 'blue') => {
@@ -605,6 +617,7 @@ export default function App() {
           onChangeMap={handleChangeMap}
           onRerollMap={handleRerollMap}
           onToggleBetaMaps={(enabled) => networkClient.updateRoomConfig({ includeBetaMaps: enabled })}
+          onChangeTransportPreference={handleChangeTransportPreference}
           onSwitchTeam={handleSwitchTeam}
           onPatchSettings={handlePatchRoomSettings}
           onSetBots={handleSetBots}
@@ -623,6 +636,7 @@ export default function App() {
           snapshot={snapshot}
           localPlayerId={networkClient.playerId}
           pingMs={pingMs}
+          transport={room.lan?.activeTransport ?? networkClient.getActiveTransport()}
           showLeaderboard={showLeaderboard && shellState === 'playing'}
           killFeed={killFeed}
           flagBanner={flagBanner}

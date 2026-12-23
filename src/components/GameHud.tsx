@@ -3,6 +3,7 @@ import { ArrowRight, Flag, ShieldCheck, Wifi, Wind, Zap } from 'lucide-react';
 import type { ArenaEnvStatus } from '../game/ArenaScene';
 import { POWERUP_META } from '../shared/config';
 import {
+  ActiveTransport,
   FlagBannerEvent,
   KillFeedEvent,
   MatchSnapshot,
@@ -15,6 +16,7 @@ interface GameHudProps {
   snapshot: MatchSnapshot | null;
   localPlayerId: string;
   pingMs: number | null;
+  transport?: ActiveTransport;
   showLeaderboard: boolean;
   killFeed: KillFeedEvent[];
   flagBanner: FlagBannerEvent | null;
@@ -38,6 +40,7 @@ export const GameHud: React.FC<GameHudProps> = React.memo(({
   snapshot,
   localPlayerId,
   pingMs,
+  transport = 'server',
   showLeaderboard,
   killFeed,
   flagBanner,
@@ -134,10 +137,15 @@ export const GameHud: React.FC<GameHudProps> = React.memo(({
                   ? 'text-amber-400'
                   : 'text-red-400'
           }`}
-          title="Network round-trip latency"
+          title={transport === 'lan' ? 'Direct LAN latency' : 'Server round-trip latency'}
         >
           <Wifi className="w-2.5 h-2.5" />
           <span>{pingMs === null ? '--' : `${pingMs}`}</span>
+          {transport === 'lan' && (
+            <span className="text-[9px] uppercase tracking-wider text-emerald-300/90">
+              LAN
+            </span>
+          )}
         </div>
 
         <div className="absolute left-1/2 -translate-x-1/2 flex items-center gap-2.5 text-slate-100/90">

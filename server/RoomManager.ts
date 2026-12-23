@@ -35,7 +35,11 @@ export class RoomManager {
       playerId,
       socketId,
       nickname,
-      this.io,
+      {
+        emitAll: (event, payload) => this.io.to(code).emit(event, payload),
+        emitTo: (targetSocketId, event, payload) =>
+          this.io.to(targetSocketId).emit(event, payload),
+      },
       (emptyCode) => {
         this.rooms.delete(emptyCode);
       },

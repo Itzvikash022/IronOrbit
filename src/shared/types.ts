@@ -316,6 +316,31 @@ export interface LobbyPlayer {
   isBot?: boolean;
 }
 
+export type TransportPreference = 'auto' | 'server';
+export type ActiveTransport = 'server' | 'lan';
+
+export interface LanPeerReport {
+  direct: boolean;
+  candidateType: string;
+  rttMs: number | null;
+}
+
+export interface RoomLanState {
+  preference: TransportPreference;
+  hostCapable: boolean;
+  /** True when every connected human guest has a verified direct LAN link to the host (or solo). */
+  lanReady: boolean;
+  /** Active transport for the current/next match. */
+  activeTransport: ActiveTransport;
+  /** Per-player direct LAN status keyed by playerId (non-host humans). */
+  peerStatus: Record<string, LanPeerReport>;
+}
+
+export interface RoomBroadcaster {
+  emitAll(event: string, payload: unknown): void;
+  emitTo(socketId: string, event: string, payload: unknown): void;
+}
+
 export interface RoomInfo {
   code: string;
   hostId: string;
@@ -328,6 +353,8 @@ export interface RoomInfo {
   botDifficulty: BotDifficulty;
   /** When true, Randomize / Play Again may pick beta maps. */
   includeBetaMaps: boolean;
+  /** Hybrid LAN P2P vs cloud server transport state. */
+  lan?: RoomLanState;
 }
 
 export interface LeaderboardEntry {

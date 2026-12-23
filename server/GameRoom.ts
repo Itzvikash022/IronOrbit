@@ -1,4 +1,3 @@
-import { Server } from 'socket.io';
 import {
   DEFAULT_GAME_SETTINGS,
   RECONNECT_GRACE_MS,
@@ -8,6 +7,10 @@ import {
 } from '../src/shared/config.ts';
 import { newMatchSeed } from '../src/shared/hazards.ts';
 import { ARENA_MAPS, getRandomMapId } from '../src/shared/maps.ts';
+import {
+  computeRoomLanReady,
+  resolveMatchTransport,
+} from '../src/network/lanPolicy.ts';
 import {
   hasPowerUp,
   registerFireClick,
@@ -22,23 +25,27 @@ import {
   tickAmmoRegen,
 } from '../src/shared/rules.ts';
 import type {
+  ActiveTransport,
   BotDifficulty,
   FlagBannerEvent,
   FlagEntity,
   GameMode,
   GameSettings,
   KillFeedEvent,
+  LanPeerReport,
   LobbyPlayer,
   MapId,
   MatchResult,
   MatchSnapshot,
   PlayerInputState,
   ProjectileEntity,
+  RoomBroadcaster,
   RoomInfo,
   SupplyCrateEntity,
   TankEntity,
   TeamId,
   TerrainUltState,
+  TransportPreference,
 } from '../src/shared/types.ts';
 import { isTeamMode } from '../src/shared/types.ts';
 import { decideBotAction } from './BotAI.ts';
@@ -69,7 +76,7 @@ interface PlayerSession {
 
 export class GameRoom {
   readonly code: string;
-  private io: Server;
+  private broadcaster: RoomBroadcaster;
   hostId: string;
   mode: GameMode = 'deathmatch';
   mapId: MapId;
@@ -88,6 +95,13 @@ export class GameRoom {
   private terrainUlt: TerrainUltState | null = null;
   private terrainBurnAcc = 0;
 
+  private transportPreference: TransportPreference = 'auto';
+  private lanHostCapable = false;
+  private lanPeerStatus = new Map<string, LanPeerReport>();
+  activeTransport: ActiveTransport = 'server';
+  /** When true, startMatch always executes locally in this GameRoom instance (used by browser LAN host). */
+  private localAuthoritativeOnly = false;
+
   private tanks: TankEntity[] = [];
   private projectiles: ProjectileEntity[] = [];
   private crates: SupplyCrateEntity[] = [];
@@ -96,7 +110,7 @@ export class GameRoom {
 
   private matchStartTime = 0;
   private lastTickTime = 0;
-  private tickTimer: NodeJS.Timeout | null = null;
+  private tickTimer: ReturnType<typeof setInterval> | null = null;
   private killCounter = 0;
   private lastMatchResult: MatchResult | null = null;
   private onEmptyCallback: (code: string) => void;
@@ -108,12 +122,12 @@ export class GameRoom {
     hostPlayerId: string,
     hostSocketId: string,
     hostNickname: string,
-    io: Server,
+    broadcaster: RoomBroadcaster,
     onEmpty: (code: string) => void,
     initialSettings?: Partial<GameSettings>
   ) {
     this.code = code;
-    this.io = io;
+    this.broadcaster = broadcaster;
     this.hostId = hostPlayerId;
     this.mapId = getRandomMapId();
     this.settings = sanitizeGameSettings(initialSettings, DEFAULT_GAME_SETTINGS);
@@ -205,7 +219,7 @@ export class GameRoom {
       }
 
       if (wasDisconnected) {
-        this.io.to(this.code).emit('player:reconnected', {
+        this.broadcaster.emitAll('player:reconnected', {
           playerId,
           nickname: existing.nickname,
         });
@@ -234,8 +248,13 @@ export class GameRoom {
 
     const session = this.addSession(playerId, socketId, cleanNick);
 
+    // Clear stale LAN report for new player until they complete WebRTC probe to host
+    if (playerId !== this.hostId) {
+      this.lanPeerStatus.delete(playerId);
+    }
+
     // If match is already in progress, spawn tank into the live arena
-    if (this.status === 'playing') {
+    if (this.status === 'playing' && (this.activeTransport === 'server' || this.localAuthoritativeOnly)) {
       const tank = this.createTankForSession(session, Date.now());
       this.tanks.push(tank);
     }
@@ -363,7 +382,7 @@ export class GameRoom {
       }
     }
 
-    this.io.to(this.code).emit('player:disconnected', {
+    this.broadcaster.emitAll('player:disconnected', {
       playerId,
       nickname: session.nickname,
       temporary: true,
@@ -377,6 +396,7 @@ export class GameRoom {
 
     this.socketToPlayer.delete(session.socketId);
     this.sessions.delete(playerId);
+    this.lanPeerStatus.delete(playerId);
 
     const tank = this.tanks.find((t) => t.id === playerId);
     if (
@@ -409,22 +429,133 @@ export class GameRoom {
     }
 
     // Reassign host if needed (humans only)
+    let lanHostDropped = false;
     if (this.hostId === playerId) {
       const nextHost =
         Array.from(this.sessions.values()).find((s) => s.connected && !s.isBot) ??
         Array.from(this.sessions.values()).find((s) => !s.isBot);
       if (nextHost) {
         this.hostId = nextHost.playerId;
+        this.lanHostCapable = false;
+        this.lanPeerStatus.clear();
+        if (this.status === 'playing' && this.activeTransport === 'lan' && !this.localAuthoritativeOnly) {
+          lanHostDropped = true;
+          this.status = 'lobby';
+          this.activeTransport = 'server';
+          this.lastMatchResult = null;
+        }
       }
     }
 
-    this.io.to(this.code).emit('player:disconnected', {
+    this.broadcaster.emitAll('player:disconnected', {
       playerId,
       nickname: session.nickname,
       temporary: false,
       reason,
     });
     this.broadcastRoomInfo();
+    if (lanHostDropped) {
+      this.broadcaster.emitAll('lan:hostDropped', {
+        newHostId: this.hostId,
+      });
+      this.broadcaster.emitAll('room:returnedToLobby', this.getRoomInfo());
+    }
+  }
+
+  getSocketIdForPlayer(playerId: string): string | null {
+    const session = this.sessions.get(playerId);
+    if (!session || session.isBot || !session.connected) return null;
+    return session.socketId;
+  }
+
+  reportLanHostCapable(playerId: string, capable: boolean): void {
+    if (playerId !== this.hostId) return;
+    if (this.lanHostCapable === capable) return;
+    this.lanHostCapable = Boolean(capable);
+    this.broadcastRoomInfo();
+  }
+
+  reportLanPeerStatus(
+    playerId: string,
+    hostId: string,
+    report: LanPeerReport
+  ): void {
+    if (hostId !== this.hostId || playerId === this.hostId) return;
+    const session = this.sessions.get(playerId);
+    if (!session || session.isBot) return;
+    this.lanPeerStatus.set(playerId, {
+      direct: Boolean(report.direct),
+      candidateType: String(report.candidateType || 'unknown').slice(0, 24),
+      rttMs:
+        typeof report.rttMs === 'number' && Number.isFinite(report.rttMs)
+          ? Math.max(0, Math.round(report.rttMs))
+          : null,
+    });
+    this.broadcastRoomInfo();
+  }
+
+  isLanReady(): boolean {
+    const players: LobbyPlayer[] = Array.from(this.sessions.values()).map((s) => ({
+      id: s.playerId,
+      nickname: s.nickname,
+      team: s.team,
+      skinIndex: s.skinIndex,
+      isHost: s.playerId === this.hostId,
+      connected: s.connected,
+      isBot: s.isBot || undefined,
+    }));
+    const peerRecord: Record<string, LanPeerReport> = {};
+    for (const [k, v] of this.lanPeerStatus.entries()) {
+      peerRecord[k] = v;
+    }
+    return computeRoomLanReady(
+      players,
+      this.hostId,
+      this.lanHostCapable,
+      this.transportPreference,
+      peerRecord
+    );
+  }
+
+  /** Populates sessions & settings from a server RoomInfo so the browser host runs the exact same simulation. */
+  hydrateFromRoomInfo(roomInfo: RoomInfo, hostSocketId: string): void {
+    this.localAuthoritativeOnly = true;
+    this.activeTransport = 'lan';
+    this.stopLoop();
+    this.sessions.clear();
+    this.socketToPlayer.clear();
+    this.hostId = roomInfo.hostId;
+    this.mode = roomInfo.mode;
+    this.modeHandler = createGameModeHandler(this.mode);
+    this.mapId = roomInfo.mapId;
+    this.settings = sanitizeGameSettings(roomInfo.settings, DEFAULT_GAME_SETTINGS);
+    this.botDifficulty = roomInfo.botDifficulty;
+    this.includeBetaMaps = Boolean(roomInfo.includeBetaMaps);
+    this.status = 'lobby';
+
+    for (const p of roomInfo.players) {
+      const sock =
+        p.id === roomInfo.hostId
+          ? hostSocketId
+          : p.isBot
+            ? `bot-socket:${p.id}`
+            : `rtc:${p.id}`;
+      const session: PlayerSession = {
+        playerId: p.id,
+        socketId: sock,
+        nickname: p.nickname,
+        team: p.team,
+        skinIndex: p.skinIndex,
+        connected: p.connected,
+        disconnectedAt: 0,
+        input: { seq: 0, thrust: false, aimAngle: 0 },
+        pendingShots: 0,
+        flipState: { pendingClicks: 0, lastClickAt: 0 },
+        isBot: Boolean(p.isBot),
+      };
+      this.sessions.set(p.id, session);
+      this.socketToPlayer.set(sock, p.id);
+    }
   }
 
   updateLobbyConfig(
@@ -434,10 +565,18 @@ export class GameRoom {
       mapId?: MapId;
       rerollMap?: boolean;
       includeBetaMaps?: boolean;
+      transportPreference?: TransportPreference;
       settings?: Partial<GameSettings>;
     }
   ): void {
     if (requesterId !== this.hostId) return;
+
+    if (
+      payload.transportPreference === 'auto' ||
+      payload.transportPreference === 'server'
+    ) {
+      this.transportPreference = payload.transportPreference;
+    }
 
     if (typeof payload.includeBetaMaps === 'boolean') {
       this.includeBetaMaps = payload.includeBetaMaps;
@@ -500,6 +639,23 @@ export class GameRoom {
       this.mapId = getRandomMapId(undefined, this.includeBetaMaps);
     }
 
+    // In server mode, delegate match simulation to the LAN Host when every human is directly on LAN.
+    if (!this.localAuthoritativeOnly) {
+      const transport = resolveMatchTransport(this.isLanReady(), this.transportPreference);
+      if (transport === 'lan') {
+        this.stopLoop();
+        this.activeTransport = 'lan';
+        this.status = 'playing';
+        this.lastMatchResult = null;
+        this.broadcastRoomInfo();
+        this.broadcaster.emitAll('match:lanStart', {
+          room: this.getRoomInfo(),
+        });
+        return;
+      }
+      this.activeTransport = 'server';
+    }
+
     const nowMs = Date.now();
     const map = ARENA_MAPS[this.mapId];
     this.matchSeed = newMatchSeed();
@@ -560,7 +716,7 @@ export class GameRoom {
     }
 
     this.broadcastRoomInfo();
-    this.io.to(this.code).emit('match:started', {
+    this.broadcaster.emitAll('match:started', {
       room: this.getRoomInfo(),
       snapshot: this.buildSnapshot(nowMs),
     });
@@ -568,17 +724,28 @@ export class GameRoom {
     this.startLoop();
   }
 
+  finishLanMatch(requesterId: string, result: MatchResult): void {
+    if (requesterId !== this.hostId) return;
+    if (this.activeTransport !== 'lan' || this.status !== 'playing') return;
+    this.stopLoop();
+    this.status = 'ended';
+    this.lastMatchResult = result;
+    this.broadcastRoomInfo();
+    this.broadcaster.emitAll('match:ended', result);
+  }
+
   returnToLobby(requesterId: string): void {
     if (requesterId !== this.hostId) return;
     this.stopLoop();
     this.status = 'lobby';
+    this.activeTransport = 'server';
     this.lastMatchResult = null;
     this.projectiles = [];
     this.crates = [];
     this.tanks = [];
     this.mapId = getRandomMapId(undefined, this.includeBetaMaps);
     this.broadcastRoomInfo();
-    this.io.to(this.code).emit('room:returnedToLobby', this.getRoomInfo());
+    this.broadcaster.emitAll('room:returnedToLobby', this.getRoomInfo());
   }
 
   handleInput(socketId: string, input: PlayerInputState): void {
@@ -621,6 +788,22 @@ export class GameRoom {
       isBot: s.isBot || undefined,
     }));
 
+    const peerStatus: Record<string, LanPeerReport> = {};
+    for (const [k, v] of this.lanPeerStatus.entries()) {
+      peerStatus[k] = v;
+    }
+    const lanReady = computeRoomLanReady(
+      players,
+      this.hostId,
+      this.lanHostCapable,
+      this.transportPreference,
+      peerStatus
+    );
+    const activeTransport: ActiveTransport =
+      this.status === 'playing'
+        ? this.activeTransport
+        : resolveMatchTransport(lanReady, this.transportPreference);
+
     return {
       code: this.code,
       hostId: this.hostId,
@@ -631,11 +814,21 @@ export class GameRoom {
       settings: this.settings,
       botDifficulty: this.botDifficulty,
       includeBetaMaps: this.includeBetaMaps,
+      lan: {
+        preference: this.transportPreference,
+        hostCapable: this.lanHostCapable,
+        lanReady,
+        activeTransport,
+        peerStatus,
+      },
     };
   }
 
   getCurrentSnapshot(): MatchSnapshot | null {
     if (this.status !== 'playing') return null;
+    if (this.activeTransport === 'lan' && !this.localAuthoritativeOnly) {
+      return null;
+    }
     return this.buildSnapshot(Date.now());
   }
 
@@ -644,7 +837,7 @@ export class GameRoom {
   }
 
   private broadcastRoomInfo(): void {
-    this.io.to(this.code).emit('room:updated', this.getRoomInfo());
+    this.broadcaster.emitAll('room:updated', this.getRoomInfo());
   }
 
   private createTankForSession(session: PlayerSession, nowMs: number): TankEntity {
@@ -740,7 +933,7 @@ export class GameRoom {
       }
     }
 
-    this.io.to(this.code).emit('terrain:ult', {
+    this.broadcaster.emitAll('terrain:ult', {
       kind,
       ownerId: collector.id,
       ownerName: collector.nickname,
@@ -844,14 +1037,14 @@ export class GameRoom {
     const map = ARENA_MAPS[this.mapId];
     const combatCallbacks: CombatEventCallbacks = {
       onShotFired: (proj, shooter) => {
-        this.io.to(this.code).emit('shot:fired', {
+        this.broadcaster.emitAll('shot:fired', {
           projectile: proj,
           shooterId: shooter.id,
           aimAngle: shooter.aimAngle,
         });
       },
       onProjectileImpact: (x, y, hitTankId, damage, blocked) => {
-        this.io.to(this.code).emit('projectile:impact', {
+        this.broadcaster.emitAll('projectile:impact', {
           x,
           y,
           hitTankId,
@@ -878,14 +1071,14 @@ export class GameRoom {
           victimTeam: victim.team,
           timestamp: nowMs,
         };
-        this.io.to(this.code).emit('tank:killed', {
+        this.broadcaster.emitAll('tank:killed', {
           killFeed,
           x: victim.x,
           y: victim.y,
         });
       },
       onTankRespawned: (tank) => {
-        this.io.to(this.code).emit('tank:respawned', {
+        this.broadcaster.emitAll('tank:respawned', {
           tankId: tank.id,
           x: tank.x,
           y: tank.y,
@@ -908,7 +1101,7 @@ export class GameRoom {
 
       const refilled = tickAmmoRegen(tank, dt, this.settings);
       if (refilled) {
-        this.io.to(session.socketId).emit('ammo:refilled', { ammo: tank.ammo });
+        this.broadcaster.emitTo(session.socketId, 'ammo:refilled', { ammo: tank.ammo });
       }
 
       if (session.pendingShots > 0) {
@@ -934,7 +1127,7 @@ export class GameRoom {
     // 1b. Environment hazards: lava burns, stun bombs, wall turrets
     this.hazards.tick(nowMs, dt, this.tanks, this.projectiles, this.mode, this.settings, {
       onTurretShot: (proj, turret) => {
-        this.io.to(this.code).emit('shot:fired', {
+        this.broadcaster.emitAll('shot:fired', {
           projectile: proj,
           shooterId: turret.id,
           aimAngle: turret.angle,
@@ -972,10 +1165,10 @@ export class GameRoom {
     // 4. Step supply crates and power-ups
     this.powerUps.tick(this.crates, this.tanks, map, this.settings, nowMs, {
       onCrateSpawned: (crate) => {
-        this.io.to(this.code).emit('crate:spawned', crate);
+        this.broadcaster.emitAll('crate:spawned', crate);
       },
       onCrateCollected: (crate, collector) => {
-        this.io.to(this.code).emit('crate:collected', {
+        this.broadcaster.emitAll('crate:collected', {
           crateId: crate.id,
           powerUp: crate.powerUp,
           collectorId: collector.id,
@@ -1003,7 +1196,7 @@ export class GameRoom {
     // 6. Check milestone instant-win condition and match timer expiry
     const elapsedSec = (nowMs - this.matchStartTime) / 1000;
     if (checkMilestoneReached(this.mode, this.settings, this.tanks, this.teamScores)) {
-      this.io.to(this.code).emit('match:snapshot', this.buildSnapshot(nowMs));
+      this.broadcaster.emitAll('match:snapshot', this.buildSnapshot(nowMs));
       this.endMatch(Math.max(1, Math.round(elapsedSec)), 'milestone');
       return;
     }
@@ -1015,11 +1208,11 @@ export class GameRoom {
     }
 
     // 7. Broadcast snapshot
-    this.io.to(this.code).emit('match:snapshot', this.buildSnapshot(nowMs));
+    this.broadcaster.emitAll('match:snapshot', this.buildSnapshot(nowMs));
   }
 
   private emitFlagEvent(ev: FlagBannerEvent): void {
-    this.io.to(this.code).emit('flag:event', ev);
+    this.broadcaster.emitAll('flag:event', ev);
   }
 
   private buildSnapshot(nowMs: number): MatchSnapshot {
@@ -1063,6 +1256,6 @@ export class GameRoom {
     );
     this.lastMatchResult = result;
     this.broadcastRoomInfo();
-    this.io.to(this.code).emit('match:ended', result);
+    this.broadcaster.emitAll('match:ended', result);
   }
 }

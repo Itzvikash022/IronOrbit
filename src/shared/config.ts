@@ -4,7 +4,7 @@ import type { GameSettings, PowerUpType } from './types.ts';
  * Bump whenever client/server wire format or shared simulation changes in a way that makes
  * old and new builds desync. Mismatched clients are refused with a refresh prompt.
  */
-export const PROTOCOL_VERSION = 3;
+export const PROTOCOL_VERSION = 4;
 
 export const TANK_RADIUS = 20;
 export const PROJECTILE_RADIUS = 8;
